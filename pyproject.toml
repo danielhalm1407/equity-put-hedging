@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "equity-put-hedging"
+version = "0.1.0"
+description = "Hedging an equity portfolio with put options: the research, its code and its published pages."
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "scipy",
+    "plotly",
+    "kaleido",
+    "markdown-it-py",
+]
+
+[project.optional-dependencies]
+# Refreshing the energy series only; the saved copy is in data/processed.
+data = ["yfinance"]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]

@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+.env
+.ipynb_checkpoints/
+.DS_Store
+# Rewritten on every build of Appendix B, and read by nothing else.
+data/outputs/option_monetisation/
