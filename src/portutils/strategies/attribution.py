@@ -40,8 +40,10 @@ import itertools
 import numpy as np
 import pandas as pd
 
+from ..analysis.performance import ReturnAttribution
+from .blotter import positions, realised_gains
 from .instruments.pricing import black_scholes_put
-from .instruments.vol import synthetic_iv_surface
+from .instruments.vol import damp_spike, synthetic_iv_surface
 
 # The four inputs, in the order the output columns use. Names are the column names.
 FACTORS = ("spot", "skew_slide", "vol_level", "time")
@@ -50,12 +52,18 @@ FACTORS = ("spot", "skew_slide", "vol_level", "time")
 BARS_PER_YEAR = 252.0
 
 
-def put_value(spot, strike, tau, base, spot_ref, rate=0.02, div_yield=0.0, **vol_kwargs):
+def put_value(spot, strike, tau, base, spot_ref, rate=0.02, div_yield=0.0, spike_speed=None,
+              **vol_kwargs):
     """The v2 put price: implied vol read off the synthetic surface at this strike, then priced.
 
     The same two calls the rule makes in ``_vol_for`` and ``OptionLeg.price``, so an attribution
     of a run's leg reproduces that run's own marks rather than a near copy of them.
+
+    ``spike_speed`` applies the run's limit on volatility spikes (``vol.damp_spike``), which the runs
+    behind the published pages have used since 13-08. Off by default, as in the rule.
     """
+    if spike_speed is not None:
+        base = damp_spike(base, tau, speed=spike_speed)
     iv = float(synthetic_iv_surface(strike, tau, spot_ref, base=base, **vol_kwargs))
     return float(black_scholes_put(spot, strike, tau, iv, rate=rate, div_yield=div_yield)), iv
 
@@ -136,3 +144,46 @@ def attribute_leg(spot, iv, strike, open_ts, expiry_bar, rate=0.02, div_yield=0.
                      **{k: v / p0 for k, v in parts.items()},
                      "multiple_full_tenor": full / p0})
     return pd.DataFrame(rows).set_index("date")
+
+
+def hedge_attribution(series, blotter, underlying, start=None):
+    """Split a hedged portfolio's cumulative return into the underlying it held and its options.
+
+    Added 2026-12-23 (plan 13-06). The arithmetic is ``ReturnAttribution``'s, on the units actually
+    held each day: yesterday's units earn today's price change. Cash earns nothing in these runs, so
+    everything the underlying does not explain is the options, INCLUDING the bid/ask paid on them.
+
+    Returns a per-day frame in points of starting value (100 = the start), where ``underlying`` +
+    ``options`` = ``total`` on every day. ``underlying`` is split again into ``start_units`` (what
+    the first day's holding would have earned if never touched) and ``traded_units`` (the effect of
+    selling the underlying to buy puts, and of buying it with what the puts raised).
+
+    Each instrument is also split into ``_realised`` and ``_unrealised`` (2026-12-24), at average
+    cost, as in the portfolio console: a sale, or a put settled at expiry, banks its gain or loss,
+    and the rest is the mark on what is still held.
+
+    ``start`` (2026-12-24) counts from a later day of the same run: each part becomes its change since
+    that day, in points of the portfolio's value ON that day. The hedge is not restarted.
+    """
+    spot = series["spot"].astype(float)
+    equity = series["equity"].astype(float)
+    units = positions(blotter, underlying, index=series.index)["units"]
+    weights = pd.DataFrame({underlying: units * spot / equity})
+    res = ReturnAttribution(weights, spot.pct_change().fillna(0.0).to_frame(underlying),
+                            # Weights are after the day's trades, so they earn from the next day.
+                            shift_weights=True, equity=equity, residual_label="options").run()
+    out = pd.DataFrame({"underlying": res.cum_col[underlying], "options": res.cum_col["options"],
+                        "total": res.wealth_change})
+    out["start_units"] = units.iloc[0] * (spot - spot.iloc[0]) / equity.iloc[0] * 100.0
+    out["traded_units"] = out["underlying"] - out["start_units"]
+    # Realised comes from the fills, through the same Position the simulator and the live book use.
+    # Unrealised is what remains of the exact total, so the two parts always add up to it.
+    gains = realised_gains(blotter, underlying)
+    for leg in ("underlying", "options"):
+        done = gains[leg].cumsum().reindex(out.index, method="ffill").fillna(0.0)
+        out[f"{leg}_realised"] = done / equity.iloc[0] * 100.0
+        out[f"{leg}_unrealised"] = out[leg] - out[f"{leg}_realised"]
+    if start is not None:
+        out = out.loc[start:]
+        out = (out - out.iloc[0]) * 100.0 / (100.0 + out["total"].iloc[0])
+    return out
