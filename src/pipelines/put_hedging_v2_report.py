@@ -90,7 +90,6 @@ PERIODS.update({key: (a, b) for key, (a, b, _) in EXAMPLES.items()})
 # The three-panel comparison opens the page (2026-12-26, user). The write-up places it itself, right
 # under the sub-heading the main report links to, so it is not in this map.
 FIGURE_AT = {**{title: key for key, (_, _, title) in EXAMPLES.items()},
-             "Ending equity and drawdown depend": "outcomes",
              "size of the hedge": "size",
              "can reduce the worst drawdowns": "windows",
              "during the Great Financial Crisis": "crisis",
@@ -193,14 +192,16 @@ _SIZE_SCRIPT = """
 <script>
 window.addEventListener("load", function () {
   // Eight strategy names cannot sit side by side on a phone. Their colours are in the legend below.
-  var levels = document.getElementById("fig-measures");
-  if (levels && levels.on && window.innerWidth < 700) {
+  // The main report carries the comparison twice, once for three strategies and once for all of them.
+  ["fig-measures", "fig-rules-measures"].forEach(function (id) {
+    var levels = document.getElementById(id);
+    if (!levels || !levels.on || window.innerWidth >= 700) return;
     Plotly.relayout(levels, {"xaxis3.showticklabels": false});
     // Nor is there room for the names of SPY's lines beside the last strategy. A tap still names them.
     var named = [];
     levels.data.forEach(function (t, i) { if (t.mode === "lines+text") named.push(i); });
     Plotly.restyle(levels, {mode: "lines"}, named);
-  }
+  });
   var gd = document.getElementById("fig-size");
   if (!gd || !gd.on) return;
   // On a phone the size row wraps onto a second line, so the rules below it start lower.
@@ -473,6 +474,38 @@ LEVELS = {"score": dict(title="Score", axis="Score (SPY = 1)", high=True, form="
           "equity": dict(title="Ending equity", axis="Ending Equity per $100", high=True, form="${:.2f}")}
 
 
+def part_outcomes(part, rule, market):
+    """``measure_outcomes`` for one hedge over one set of windows. ``part`` has one row per window.
+    Shared with Appendix D.2, where a hedge is a trigger and a strike (13-09)."""
+    rows = []
+    for measure, how in LEVELS.items():
+        versus = {"score": pd.Series(1.0, index=part.index), "dd": part.spy_dd,
+                  "equity": part.benchmark}[measure]
+        for outcome in LEVEL_MARKS:
+            if outcome == "Median":
+                value, other = part[measure].median(), versus.median()
+                period = f"Median of {len(part)} windows"
+            elif outcome.endswith("%") and not (rule == "SPY" and measure == "score"):
+                # SPY's own tenth, not SPY in the hedge's, so that it matches SPY's line.
+                side, share = outcome.split()
+                q = float(share.rstrip("%")) / 100
+                q = q if (side == "Worst") == how["high"] else 1 - q
+                value, other = part[measure].quantile(q), versus.quantile(q)
+                period = (f"One window in {'ten' if share == '10%' else 'five'} was "
+                          f"{'worse' if side == 'Worst' else 'better'}")
+            # SPY scores one against itself in every year, so it has no worst or best score.
+            elif rule == "SPY" and measure == "score":
+                continue
+            else:
+                low = (outcome == "Worst") == how["high"]
+                at = part[measure].idxmin() if low else part[measure].idxmax()
+                value, other, row = part.at[at, measure], versus[at], part.loc[at]
+                period = f"{row.start:%d %b %Y} to {pd.Timestamp(row.end):%d %b %Y}"
+            rows.append(dict(rule=rule, market=market, measure=measure, outcome=outcome,
+                             value=value, spy=other, period=period, count=len(part)))
+    return rows
+
+
 def measure_outcomes(windows, spot):
     """The median, the best and worst tenth, and the best and worst year of EACH measure on its own,
     by rule and type of window. A tenth is the level that one window in ten lies beyond, and a fifth
@@ -490,31 +523,7 @@ def measure_outcomes(windows, spot):
             equity=lambda x: x.benchmark, dd=lambda x: x.spy_dd, score=1.0)
         for rule in ["SPY", *NAMES]:
             part = (spy if rule == "SPY" else group[group.rule == rule]).sort_values("start")
-            for measure, how in LEVELS.items():
-                versus = {"score": pd.Series(1.0, index=part.index), "dd": part.spy_dd,
-                          "equity": part.benchmark}[measure]
-                for outcome in LEVEL_MARKS:
-                    if outcome == "Median":
-                        value, other = part[measure].median(), versus.median()
-                        period = f"Median of {len(part)} windows"
-                    elif outcome.endswith("%") and not (rule == "SPY" and measure == "score"):
-                        # SPY's own tenth, not SPY in the hedge's, so that it matches SPY's line.
-                        side, share = outcome.split()
-                        q = float(share.rstrip("%")) / 100
-                        q = q if (side == "Worst") == how["high"] else 1 - q
-                        value, other = part[measure].quantile(q), versus.quantile(q)
-                        period = (f"One window in {'ten' if share == '10%' else 'five'} was "
-                                  f"{'worse' if side == 'Worst' else 'better'}")
-                    # SPY scores one against itself in every year, so it has no worst or best score.
-                    elif rule == "SPY" and measure == "score":
-                        continue
-                    else:
-                        low = (outcome == "Worst") == how["high"]
-                        at = part[measure].idxmin() if low else part[measure].idxmax()
-                        value, other, row = part.at[at, measure], versus[at], part.loc[at]
-                        period = f"{row.start:%d %b %Y} to {pd.Timestamp(row.end):%d %b %Y}"
-                    rows.append(dict(rule=rule, market=market, measure=measure, outcome=outcome,
-                                     value=value, spy=other, period=period, count=len(part)))
+            rows += part_outcomes(part, rule, market)
     return pd.DataFrame(rows)
 
 
@@ -1063,8 +1072,7 @@ def build(show_values=False):
     for fig in (split, by_rule, basis):
         fig.add_vline(x=pd.Timestamp(v["low_day"]), row="all", col=1,
                       line=dict(color=theme.INK, width=1.2, dash="dash"))
-    points = equity_drawdown_points(d, runs[("blind roll", "full")]["series"]["spot"])
-    figures = {"outcomes": fig_equity_drawdown(points), "measures": fig_measures(levels), "size": fig_size(table, d.drop_duplicates("start")["spy_dd"].quantile(.9) * 100), "windows": fig_windows(d),
+    figures = {"measures": fig_measures(levels), "size": fig_size(table, d.drop_duplicates("start")["spy_dd"].quantile(.9) * 100), "windows": fig_windows(d),
                "crisis": fig_paths(runs, "crisis", "Selling Rules, October 2007 to March 2009"),
                "attribution": split, "basis": basis, "attribution-low": from_low,
                "basis-low": basis_low, "attribution-2022": split22,
@@ -1089,7 +1097,7 @@ def build(show_values=False):
     from pipelines.put_hedge_levels import appendix_d
     figures.update(appendix_d(v))
     shared = dict(
-        values=v, plotly_src="../assets/plotly.min.js", section_levels=(2, 3),
+        values=v, plotly_src="../assets/plotly.min.js", section_levels=(2, 3), sentence_titles=True,
         header_note=("Figures are fully interactive. Generated from "
                      "{source_link} by <code>python -m pipelines.put_hedging_v2_report</code> on "
                      "{built}."),
@@ -1209,8 +1217,8 @@ def motivation():
 
 
 def lead():
-    """The main report's first chart, the comparison that opens this page kept to ``LEAD_RULES``, and
-    the numbers quoted beside it."""
+    """The main report's first chart, which is the comparison that opens this page kept to
+    ``LEAD_RULES``. Then that comparison whole, for its limitations, and the numbers quoted beside them."""
     levels = measure_outcomes(window_table(), report._spy_window()[0])
     at = levels[(levels.market == "All") & (levels.rule == "all at 8%, SPY")].set_index(["measure", "outcome"])
     ahead = lambda m, o: (at.value[m, o] > at.spy[m, o]) == LEVELS[m]["high"]  # noqa: E731
@@ -1221,11 +1229,11 @@ def lead():
         raise ValueError("the strategy followed has crossed one of SPY's lines: reread the primary results")
     fig = fig_measures(levels, rules=LEAD_RULES, markets=("All",), height=theme.STACKED_FIGURE_HEIGHT[3],
                        title="The Strategy Followed against SPY and a Blind Roll, over One Year")
-    return style_blind_roll(fig), measure_values(levels)
+    return style_blind_roll(fig), style_blind_roll(fig_measures(levels)), measure_values(levels)
 
 
 def excerpt():
-    """The one figure and the few numbers the main report quotes from this page."""
+    """The few numbers the main report quotes from this page."""
     d = window_table()
     table = d.groupby(["rule", "size"]).apply(measures, include_groups=False)
     key = {"V1, cash": "v1", "step down, SPY": "down", "all at 8%, SPY": "all8",
@@ -1241,7 +1249,7 @@ def excerpt():
         k, p = key[o["rule"]], o["period"]
         v[f"d_{k}_{p}_ret"], v[f"d_{k}_{p}_dd"] = report._pct(o["ret"], True), report._pct(o["dd"])
         v[f"d_spy_{p}_ret"] = report._pct(o["spy_ret"], True)
-    return style_blind_roll(fig_size(table, spy_bad)), v
+    return v
 
 
 def _append(page, html):
